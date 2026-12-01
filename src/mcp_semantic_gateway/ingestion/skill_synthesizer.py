@@ -31,6 +31,7 @@ from mcp_semantic_gateway.ingestion.skill_clusterer import UseCaseCluster
 from mcp_semantic_gateway.ingestion.skill_validator import (
     SkillPackage,
     SkillReference,
+    collect_catalog_identifiers,
     validate_skill,
 )
 from mcp_semantic_gateway.ingestion.skill_writer import (
@@ -456,6 +457,7 @@ class SkillSynthesizer:
         result = SkillSynthesisResult()
         sem = asyncio.Semaphore(cfg.max_concurrency)
         harvested_names = {t["name"] for t in harvested_tools if "name" in t}
+        catalog_identifiers = collect_catalog_identifiers(harvested_tools)
 
         async def _one(cluster: UseCaseCluster) -> None:
             async with sem:
@@ -542,6 +544,7 @@ class SkillSynthesizer:
                 report = validate_skill(
                     package,
                     harvested_names,
+                    catalog_identifiers=catalog_identifiers,
                     description_min_chars=cfg.description_min_chars,
                     description_max_chars=cfg.description_max_chars,
                     body_min_chars=cfg.body_min_chars,
