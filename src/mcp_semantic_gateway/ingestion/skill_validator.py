@@ -32,7 +32,10 @@ Validation passes
     only when it is *obviously* tool-shaped — length >= 8 AND contains an
     underscore. The dominant LLM hallucination path (declared deps that
     don't exist) is fully covered; short camelCase parameters do not
-    produce false-positive rejections.
+    produce false-positive rejections. An identifier that the harvested
+    catalog itself mentions (a tool description or an input-schema key
+    such as `updated_at`) is grounded and is never flagged; see
+    :func:`collect_catalog_identifiers`.
 
 ``length-bounds``
     ``body_markdown`` length within configured bounds; each
@@ -41,7 +44,9 @@ Validation passes
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Literal
 
@@ -54,6 +59,7 @@ __all__ = [
     "ValidationFailure",
     "ValidationReport",
     "validate_skill",
+    "collect_catalog_identifiers",
     "PassName",
 ]
 
@@ -139,6 +145,32 @@ _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 # matches any identifier; the heuristic does the real work.
 _TOOL_REF_PATTERN = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_-]*)`")
 
+# Bare identifiers inside catalog text (descriptions, serialized schemas).
+_IDENTIFIER_PATTERN = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]*")
+
+
+# ---------------------------------------------------------------------------
+# Catalog grounding
+# ---------------------------------------------------------------------------
+
+
+def collect_catalog_identifiers(tools: Iterable[dict]) -> set[str]:
+    """Return every identifier the harvested catalog mentions besides tool names.
+
+    Scans each tool's ``description`` and its ``inputSchema`` (property
+    names, enum values, nested keys). A skill body that backticks one of
+    these is quoting the catalog, not inventing a tool.
+    """
+
+    identifiers: set[str] = set()
+    for tool in tools:
+        text = tool.get("description") or ""
+        schema = tool.get("inputSchema")
+        if schema:
+            text = f"{text}\n{json.dumps(schema)}"
+        identifiers.update(_IDENTIFIER_PATTERN.findall(text))
+    return identifiers
+
 
 # ---------------------------------------------------------------------------
 # Validator
@@ -149,6 +181,7 @@ def validate_skill(
     package: SkillPackage,
     harvested_tool_names: set[str] | list[str],
     *,
+    catalog_identifiers: set[str] | None = None,
     description_min_chars: int = 50,
     description_max_chars: int = 600,
     body_min_chars: int = 100,
@@ -160,9 +193,14 @@ def validate_skill(
 
     All passes are evaluated even when one fails so the report enumerates
     every distinct problem in a single call.
+
+    ``catalog_identifiers`` holds the non-tool identifiers the catalog
+    mentions (see :func:`collect_catalog_identifiers`). The body-grounding
+    check never flags a member of that set.
     """
 
     harvested: set[str] = set(harvested_tool_names)
+    grounded: set[str] = set(catalog_identifiers or ())
     failures: list[ValidationFailure] = []
 
     failures.extend(
@@ -172,7 +210,7 @@ def validate_skill(
             description_max_chars=description_max_chars,
         )
     )
-    failures.extend(_check_tool_grounding(package, harvested))
+    failures.extend(_check_tool_grounding(package, harvested, grounded))
     failures.extend(
         _check_length_bounds(
             package,
@@ -248,6 +286,7 @@ def _check_spec_conformance(
 def _check_tool_grounding(
     package: SkillPackage,
     harvested: set[str],
+    grounded: set[str],
 ) -> list[ValidationFailure]:
     failures: list[ValidationFailure] = []
 
@@ -280,6 +319,7 @@ def _check_tool_grounding(
     # length >= 8 AND contains an underscore (snake_case). That pattern
     # captures the dominant LLM hallucination (`github_invent_tool`) while
     # not flagging parameter names like `petId` or short variables.
+    # Identifiers the catalog itself mentions (``grounded``) are exempt.
     body_candidates = {
         name
         for name in _TOOL_REF_PATTERN.findall(package.body_markdown)
@@ -287,6 +327,7 @@ def _check_tool_grounding(
         and "_" in name
         and name not in harvested
         and name not in declared
+        and name not in grounded
     }
     if body_candidates:
         failures.append(

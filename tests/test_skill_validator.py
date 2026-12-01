@@ -16,6 +16,7 @@ from mcp_semantic_gateway.ingestion.skill_validator import (
     SkillReference,
     ValidationFailure,
     ValidationReport,
+    collect_catalog_identifiers,
     validate_skill,
 )
 
@@ -279,6 +280,58 @@ def test_short_underscore_identifiers_in_body_do_not_fail() -> None:
     package = make_valid_package(body_markdown=body)
     report = validate_skill(package, HARVESTED_TOOLS)
     assert report.passed is True
+
+
+CATALOG_WITH_FIELDS: list[dict[str, Any]] = [
+    {
+        "name": "github_search_issues",
+        "description": (
+            "Search issues. Fields: id (Id), updated_at (Updated at), "
+            "closed_at (Closed at)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filter_field": {"type": "string"},
+                "since_timestamp": {"type": "string", "format": "date-time"},
+            },
+        },
+    },
+]
+
+
+def test_catalog_field_names_in_body_do_not_fail_grounding() -> None:
+    """Regression: snake_case field and parameter names that the catalog
+    itself documents (tool descriptions, input-schema keys) are not
+    hallucinated tools."""
+
+    body = (
+        VALID_BODY
+        + "\n\nSet `filter_field` to `updated_at` and pass `since_timestamp`.\n"
+    )
+    package = make_valid_package(body_markdown=body)
+
+    report = validate_skill(
+        package,
+        HARVESTED_TOOLS,
+        catalog_identifiers=collect_catalog_identifiers(CATALOG_WITH_FIELDS),
+    )
+
+    assert report.passed is True
+
+
+def test_invented_tool_still_fails_with_catalog_identifiers() -> None:
+    body = VALID_BODY + "\n\nAlso consider `github_invent_tool` as a fallback.\n"
+    package = make_valid_package(body_markdown=body)
+
+    report = validate_skill(
+        package,
+        HARVESTED_TOOLS,
+        catalog_identifiers=collect_catalog_identifiers(CATALOG_WITH_FIELDS),
+    )
+
+    failure = by_reason(report, "tool_name_unresolved")
+    assert failure.details["unresolved"] == ["github_invent_tool"]
 
 
 # ---------------------------------------------------------------------------
