@@ -25,6 +25,13 @@ if TYPE_CHECKING:
     from mcp_semantic_gateway.config.models import LLMConfig
 
 
+# One request, one retry per learned rejection, one retry for a missing call.
+_MAX_REQUEST_ATTEMPTS = 4
+
+# ``max_tokens`` floor when the model chooses its own tool call.
+_AUTO_TOOL_MIN_MAX_TOKENS = 16000
+
+
 class AnthropicProvider:
     """Anthropic native chat-completions adapter."""
 
@@ -41,6 +48,11 @@ class AnthropicProvider:
             api_key=api_key,
             timeout=config.request_timeout_seconds,
         )
+        # Newer Claude models reject sampling parameters and a forced
+        # ``tool_choice``. The provider learns each rejection from the first
+        # 400 and adapts every later request on this instance.
+        self._omit_temperature = False
+        self._auto_tool_choice = False
 
     async def call(
         self,
@@ -52,23 +64,96 @@ class AnthropicProvider:
         temperature: float = 0.2,
     ) -> LLMResponse:
         system_param, user_messages = self._split_system(messages)
+        formatted_tools = self._format_tools(tools) if tools else None
+
+        parsed: LLMResponse | None = None
+        for _ in range(_MAX_REQUEST_ATTEMPTS):
+            kwargs = self._build_kwargs(
+                system_param=system_param,
+                user_messages=user_messages,
+                formatted_tools=formatted_tools,
+                force_tool=force_tool,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            try:
+                response = await self._call_with_retry(kwargs)
+            except anthropic.BadRequestError as exc:
+                if not self._adapt_to_rejection(exc, kwargs):
+                    raise
+                continue
+            parsed = self._parse_response(response)
+            # ``auto`` does not guarantee a call; ask again when it is missing.
+            if force_tool and self._auto_tool_choice and parsed.tool_name is None:
+                continue
+            return parsed
+
+        if parsed is None:
+            raise RuntimeError(
+                f"Anthropic model {self.model_id!r} rejected every request shape."
+            )
+        return parsed
+
+    # ----- helpers -----------------------------------------------------------
+
+    def _build_kwargs(
+        self,
+        *,
+        system_param: Any,
+        user_messages: list[dict[str, Any]],
+        formatted_tools: list[dict[str, Any]] | None,
+        force_tool: str | None,
+        max_tokens: int,
+        temperature: float,
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self.model_id,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": user_messages,
         }
+        if not self._omit_temperature:
+            kwargs["temperature"] = temperature
         if system_param is not None:
             kwargs["system"] = system_param
-        if tools:
-            kwargs["tools"] = self._format_tools(tools)
-        if force_tool:
+        if formatted_tools:
+            kwargs["tools"] = formatted_tools
+        if force_tool and self._auto_tool_choice:
+            # Thinking counts toward ``max_tokens`` on these models, so leave
+            # room for it ahead of the tool call.
+            kwargs["max_tokens"] = max(max_tokens, _AUTO_TOOL_MIN_MAX_TOKENS)
+            kwargs["tool_choice"] = {"type": "auto"}
+            kwargs["messages"] = [
+                *user_messages,
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Respond only by calling the `{force_tool}` "
+                                "tool. Do not answer in plain text."
+                            ),
+                        }
+                    ],
+                },
+            ]
+        elif force_tool:
             kwargs["tool_choice"] = {"type": "tool", "name": force_tool}
+        return kwargs
 
-        response = await self._call_with_retry(kwargs)
-        return self._parse_response(response)
-
-    # ----- helpers -----------------------------------------------------------
+    def _adapt_to_rejection(
+        self, exc: anthropic.BadRequestError, kwargs: dict[str, Any]
+    ) -> bool:
+        """Record a rejected parameter. Return True when a retry can succeed."""
+        msg = str(exc)
+        if "temperature" in msg and "temperature" in kwargs:
+            self._omit_temperature = True
+            return True
+        tool_choice = kwargs.get("tool_choice") or {}
+        if "tool_choice" in msg and tool_choice.get("type") == "tool":
+            self._auto_tool_choice = True
+            return True
+        return False
 
     def _split_system(
         self, messages: list[Message]
