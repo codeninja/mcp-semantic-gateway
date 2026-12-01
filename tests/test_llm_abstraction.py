@@ -37,6 +37,12 @@ class _AnthropicMessages:
 
     async def create(self, **kwargs: Any) -> Any:
         self._parent.last_kwargs = kwargs
+        self._parent.all_kwargs.append(kwargs)
+        if self._parent.scripted:
+            outcome = self._parent.scripted.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         return self._parent.canned_response
 
 
@@ -48,6 +54,8 @@ class _FakeAnthropicClient:
     def __init__(self, **kwargs: Any) -> None:
         type(self).last_init_kwargs = kwargs
         self.last_kwargs: dict[str, Any] | None = None
+        self.all_kwargs: list[dict[str, Any]] = []
+        self.scripted: list[Any] = []
         self.canned_response: Any = None
         self.messages = _AnthropicMessages(self)
 
@@ -233,6 +241,102 @@ async def test_anthropic_formats_tools_and_force_tool(
     assert response.usage.input_tokens == 20
     assert response.usage.output_tokens == 4
     assert response.usage.estimated_cost_usd is None
+
+
+def _bad_request(message: str) -> Exception:
+    import anthropic
+    import httpx
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return anthropic.BadRequestError(
+        message, response=httpx.Response(400, request=request), body=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_adapts_to_rejected_temperature_and_forced_tool(
+    monkeypatch: pytest.MonkeyPatch, anthropic_config: LLMConfig
+) -> None:
+    """Newer models 400 on ``temperature`` and on a forced ``tool_choice``.
+    The provider drops the first, downgrades the second to ``auto``, and
+    keeps both adaptations for later calls."""
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    _patch_anthropic(monkeypatch)
+
+    provider = AnthropicProvider(anthropic_config)
+    fake = provider._client  # type: ignore[attr-defined]
+    tool_call = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                type="tool_use", name="emit_use_cases", input={"use_cases": []}
+            )
+        ],
+        stop_reason="tool_use",
+        usage=SimpleNamespace(
+            input_tokens=1, output_tokens=1, cache_read_input_tokens=0
+        ),
+    )
+    text_only = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="here you go")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=1, output_tokens=1, cache_read_input_tokens=0
+        ),
+    )
+    fake.scripted = [
+        _bad_request("`temperature` is deprecated for this model."),
+        _bad_request(
+            'tool_choice: type "tool" and "any" are not supported for this model.'
+        ),
+        text_only,
+        tool_call,
+    ]
+    fake.canned_response = tool_call
+
+    schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    tools = [ToolSpec(name="emit_use_cases", description="emit", input_schema=schema)]
+    response = await provider.call(
+        [Message(role="user", content="please emit")],
+        tools=tools,
+        force_tool="emit_use_cases",
+    )
+
+    assert response.tool_name == "emit_use_cases"
+    assert len(fake.all_kwargs) == 4
+    adapted = fake.all_kwargs[-1]
+    assert "temperature" not in adapted
+    assert adapted["tool_choice"] == {"type": "auto"}
+    assert adapted["max_tokens"] >= 16000
+    assert "emit_use_cases" in adapted["messages"][-1]["content"][0]["text"]
+
+    # The adaptations persist: the next call sends the working shape first.
+    await provider.call(
+        [Message(role="user", content="again")],
+        tools=tools,
+        force_tool="emit_use_cases",
+    )
+    assert len(fake.all_kwargs) == 5
+    assert "temperature" not in fake.all_kwargs[-1]
+    assert fake.all_kwargs[-1]["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_unrelated_bad_request_propagates(
+    monkeypatch: pytest.MonkeyPatch, anthropic_config: LLMConfig
+) -> None:
+    import anthropic
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    _patch_anthropic(monkeypatch)
+
+    provider = AnthropicProvider(anthropic_config)
+    fake = provider._client  # type: ignore[attr-defined]
+    fake.scripted = [_bad_request("messages: at least one message is required")]
+
+    with pytest.raises(anthropic.BadRequestError):
+        await provider.call([Message(role="user", content="hello")])
+    assert len(fake.all_kwargs) == 1
 
 
 @pytest.mark.asyncio
